@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Geo-Tag Multiplayer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <style>
+    :root{--bg:#0b1020;--card:#0f172a;--text:#e5e7eb;--muted:#94a3b8;}
+    body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui, Arial}
+    header{padding:12px 16px;border-bottom:1px solid #1f2937}
+    #map{height:55vh}
+    .bar{display:flex;gap:8px;align-items:center;padding:10px 12px}
+    input,button{border-radius:10px;border:1px solid #334155;background:#0f172a;color:#e5e7eb;padding:10px 12px}
+    button.primary{background:#2563eb;border-color:#2563eb}
+    #log{white-space:pre-wrap;font:12px ui-monospace;background:#0f172a;border:1px solid #1f2937;border-radius:12px;padding:10px;height:22vh;overflow:auto;margin:10px}
+    #score{padding:0 12px 12px;color:#cbd5e1}
+    .pill{border:1px solid #334155;border-radius:999px;padding:4px 8px;font-size:12px}
+  </style>
+</head>
+<body>
+  <header>
+    <strong>🎯 Geo-Tag</strong> <span class="pill" id="wsState">ws: connecting…</span>
+    <span class="pill" id="geoState">geo: idle</span>
+  </header>
+
+  <div class="bar">
+    <input id="name" placeholder="Your name" maxlength="20" />
+    <button id="join" class="primary">Join</button>
+    <button id="tagBtn">Tag!</button>
+  </div>
+
+  <div id="map"></div>
+  <div id="score"></div>
+  <div id="log">Ready.</div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script>
+    // ---- Map ----
+    const map = L.map('map');
+    map.setView([9.0820, 8.6753], 6);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(map);
+
+    // ---- UI helpers ----
+    const $ = (id) => document.getElementById(id);
+    const log = (m) => { const el=$('log'); el.textContent += `\n${new Date().toLocaleTimeString()}: ${m}`; el.scrollTop=el.scrollHeight; };
+    const set = (id,v)=>{ $(id).textContent=v; };
+
+    // ---- Web Worker (distance / nearest) ----
+    let worker = new Worker('worker.js');
+
+    // ---- State ----
+    let myId = null;
+    let myPos = null;
+    let markers = new Map(); // id -> Leaflet marker
+    let roster = new Map();  // id -> {name, score}
+    let nearestTargetId = null;
+
+    // ---- WebSocket ----
+    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+    ws.onopen = ()=>{ set('wsState','ws: connected'); log('WS connected'); };
+    ws.onclose = ()=> set('wsState','ws: closed');
+    ws.onerror = ()=> set('wsState','ws: error');
+
+    ws.onmessage = (e)=>{
+      const msg = JSON.parse(e.data);
+      if (msg.type === 'welcome') {
+        myId = msg.id;
+        for (const p of msg.players) addOrUpdatePlayer(p);
+        renderScore();
+      }
+      if (msg.type === 'joined') { addOrUpdatePlayer(msg.player); renderScore(); log(`${msg.player.name} joined`); }
+      if (msg.type === 'left')   { removePlayer(msg.id); renderScore(); log(`Player left: ${msg.id}`); }
+      if (msg.type === 'pos')    { updateMarker(msg.id, msg.lat, msg.lng); }
+      if (msg.type === 'tagged') {
+        const tName = roster.get(msg.taggerId)?.name || msg.taggerId;
+        const vName = roster.get(msg.targetId)?.name || msg.targetId;
+        if (roster.has(msg.taggerId)) roster.get(msg.taggerId).score = msg.score;
+        renderScore();
+        log(`🎉 ${tName} tagged ${vName} (dist ${msg.dist.toFixed(1)} m)`);
+      }
+      if (msg.type === 'tag-failed') {
+        log(`Too far to tag (${msg.dist.toFixed(1)} m)`);
+      }
+    };
+
+    // ---- Join flow ----
+    $('join').onclick = ()=>{
+      const name = ($('name').value || 'Player').trim();
+      ws.send(JSON.stringify({ type:'join', name }));
+      $('join').disabled = true;
+      startGeo();
+    };
+
+    // ---- Geolocation ----
+    function startGeo() {
+      if (!('geolocation' in navigator)) { log('Geolocation not supported'); return; }
+      set('geoState','geo: watching…');
+      navigator.geolocation.watchPosition(
+        (pos)=>{
+          const { latitude:lat, longitude:lng } = pos.coords;
+          myPos = { lat, lng };
+          // update my marker immediately
+          updateMarker(myId, lat, lng, true);
+          // send to server
+          ws.readyState === 1 && ws.send(JSON.stringify({ type:'pos', lat, lng }));
+          // ask worker to compute nearest target
+          worker.postMessage({ type:'nearest', me: myPos, others: [...markers.keys()].filter(id=>id!==myId).map(id=>{
+            const m = markers.get(id).getLatLng(); return { id, lat:m.lat, lng:m.lng };
+          })});
+        },
+        (err)=>{ set('geoState','geo: error'); log('Geo error: '+err.message); },
+        { enableHighAccuracy:true, maximumAge:1000, timeout:10000 }
+      );
+    }
+
+    // ---- Worker messages ----
+    worker.onmessage = (e)=>{
+      const msg = e.data;
+      if (msg.type === 'nearest') {
+        nearestTargetId = msg.targetId; // may be null
+      }
+    };
+
+    // ---- Tag button ----
+    $('tagBtn').onclick = ()=>{
+      if (!nearestTargetId) { log('No one nearby to tag'); return; }
+      ws.send(JSON.stringify({ type:'tag', targetId: nearestTargetId }));
+    };
+
+    // ---- Map helpers ----
+    function addOrUpdatePlayer(p) {
+      roster.set(p.id, { name: p.name, score: p.score || 0 });
+      if (p.lat && p.lng) updateMarker(p.id, p.lat, p.lng);
+    }
+
+    function removePlayer(id) {
+      roster.delete(id);
+      const m = markers.get(id);
+      if (m) { map.removeLayer(m); markers.delete(id); }
+    }
+
+    function updateMarker(id, lat, lng, me=false) {
+      let m = markers.get(id);
+      if (!m) {
+        m = L.marker([lat, lng], { title: roster.get(id)?.name || (id===myId?'Me':'Player') });
+        m.addTo(map);
+        markers.set(id, m);
+      } else {
+        m.setLatLng([lat, lng]);
+      }
+      if (id === myId) {
+        map.setView([lat, lng], Math.max(map.getZoom(), 16));
+      }
+    }
+
+    function renderScore() {
+      const list = [...roster.entries()]
+        .sort((a,b)=> (b[1].score|0) - (a[1].score|0))
+        .map(([id,v])=> `${v.name}: ${v.score|0}${id===myId?' (you)':''}`)
+        .join(' • ');
+      $('score').textContent = 'Scoreboard — ' + (list || 'waiting for players…');
+    }
+
+    // Tip
+    log(location.protocol==='https:'?'Secure context ready.':'Tip: on mobile, open http://<LAN-IP>:8080')
+  </script>
+</body>
+</html>
